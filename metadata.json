@@ -1,0 +1,6 @@
+{
+  "name": "Qurilish Materiallari Sanoati Simulyatori",
+  "description": "Geografiya fani o'quvchilari uchun qurilish materiallari sanoatini o'rgatuvchi dinamik AI veb-simulyator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

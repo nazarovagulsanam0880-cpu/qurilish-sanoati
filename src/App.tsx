@@ -49,70 +49,81 @@ export default function App() {
   const [answers, setAnswers] = useState<Record<string, UserAnswerPayload>>({});
   const [evaluations, setEvaluations] = useState<Record<string, QuestionEvaluation>>({});
   const [isPrefetchingRemaining, setIsPrefetchingRemaining] = useState(false);
+  const [failedStep, setFailedStep] = useState<number | null>(null);
   const [remainingError, setRemainingError] = useState<string>('');
 
   const previousTitlesRef = useRef<string[]>([]);
   const activeRunIdRef = useRef(0);
 
-  const fetchRemainingQuestions = useCallback(
+  const loadSequentialSteps = useCallback(
     async (
       runId: number,
+      startStep: number,
       missionTitle: string,
-      regionContext: string,
-      avoidTitles: string[]
+      regionContext: string
     ) => {
       setIsPrefetchingRemaining(true);
+      setFailedStep(null);
       setRemainingError('');
-      try {
-        const remResp = await fetch('/api/mission/remaining', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            missionTitle,
-            regionContext,
-            previousTitles: avoidTitles,
-          }),
-        });
-        const remData = await remResp.json();
-        if (!remResp.ok) {
-          throw new Error(
-            remData?.message || "Keyingi topshiriqlarni yuklashda xatolik yuz berdi."
-          );
-        }
+
+      for (let step = startStep; step <= 5; step += 1) {
         if (activeRunIdRef.current !== runId) return;
 
-        const nextQuestions = remData.questions as SimulatorQuestion[];
-        setMission((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            questions: [prev.questions[0], ...nextQuestions],
-          };
-        });
-        setAnswers((prev) => {
-          const updated = { ...prev };
-          for (const q of nextQuestions) {
-            if (!updated[q.id]) {
-              updated[q.id] = createInitialAnswer(q);
-            }
+        try {
+          const resp = await fetch('/api/mission/question', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              step,
+              missionTitle,
+              regionContext,
+              previousTitles: previousTitlesRef.current.slice(-8),
+            }),
+          });
+          const data = await resp.json();
+
+          if (!resp.ok || !data?.question) {
+            throw new Error(
+              data?.message || `${step}-topshiriqni yuklashda xatolik yuz berdi.`
+            );
           }
-          return updated;
-        });
-        previousTitlesRef.current = [
-          ...previousTitlesRef.current,
-          ...nextQuestions.map((q) => q.title),
-        ].slice(-12);
-      } catch (err: unknown) {
-        if (activeRunIdRef.current !== runId) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : "Keyingi topshiriqlarni yuklashda xatolik yuz berdi.";
-        setRemainingError(msg);
-      } finally {
-        if (activeRunIdRef.current === runId) {
+          if (activeRunIdRef.current !== runId) return;
+
+          const q = data.question as SimulatorQuestion;
+          setMission((prev) => {
+            if (!prev) return prev;
+            if (prev.questions.some((item) => item.id === q.id)) return prev;
+            return {
+              ...prev,
+              questions: [...prev.questions, q],
+            };
+          });
+          setAnswers((prev) => {
+            if (prev[q.id]) return prev;
+            return {
+              ...prev,
+              [q.id]: createInitialAnswer(q),
+            };
+          });
+          previousTitlesRef.current = [
+            ...previousTitlesRef.current,
+            q.title,
+          ].slice(-12);
+        } catch (err: unknown) {
+          if (activeRunIdRef.current !== runId) return;
+          const msg =
+            err instanceof Error
+              ? err.message
+              : `${step}-topshiriqni yuklashda xatolik yuz berdi.`;
+          setFailedStep(step);
+          setRemainingError(msg);
           setIsPrefetchingRemaining(false);
+          return;
         }
+      }
+
+      if (activeRunIdRef.current === runId) {
+        setIsPrefetchingRemaining(false);
       }
     },
     []
@@ -125,6 +136,7 @@ export default function App() {
     setPhase('loading');
     setErrorMessage('');
     setRemainingError('');
+    setFailedStep(null);
     setCurrentIndex(0);
     setAnswers({});
     setEvaluations({});
@@ -170,12 +182,12 @@ export default function App() {
       });
       setPhase('playing');
 
-      // Prefetch Questions 2-5 in parallel immediately while student works on Q1
-      fetchRemainingQuestions(
+      // Immediately preload Q2, then Q3, Q4, Q5 sequentially in background
+      loadSequentialSteps(
         runId,
+        2,
         bundle.missionTitle,
-        bundle.regionContext,
-        previousTitlesRef.current.slice(-8)
+        bundle.regionContext
       );
     } catch (err: unknown) {
       if (activeRunIdRef.current !== runId) return;
@@ -186,7 +198,7 @@ export default function App() {
       setErrorMessage(msg);
       setPhase('error');
     }
-  }, [fetchRemainingQuestions]);
+  }, [loadSequentialSteps]);
 
   useEffect(() => {
     loadMission();
@@ -270,6 +282,7 @@ export default function App() {
             <ProgressHud
               currentQuestionNumber={currentIndex + 1}
               totalQuestions={5}
+              loadedQuestionsCount={questions.length}
               currentScore={totalScore}
               completedCount={evaluationList.length}
               missionTitle={mission.missionTitle}
@@ -281,7 +294,7 @@ export default function App() {
               <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center">
                 <Compass className="w-9 h-9 text-sky-700 animate-spin mx-auto mb-3" aria-hidden="true" />
                 <h2 className="font-display text-lg font-semibold text-slate-900">
-                  Keyingi topshiriqlar tayyorlanmoqda...
+                  {currentIndex + 1}-topshiriq tayyorlanmoqda...
                 </h2>
                 <p className="text-sm text-slate-600 mt-1">
                   Bir necha soniyadan so'ng avtomatik ochiladi.
@@ -289,24 +302,24 @@ export default function App() {
               </div>
             )}
 
-            {!currentQuestion && !isPrefetchingRemaining && remainingError && (
+            {!currentQuestion && !isPrefetchingRemaining && remainingError && failedStep && (
               <div className="bg-white border border-red-200 rounded-2xl p-8 text-center">
                 <AlertCircle className="w-9 h-9 text-red-600 mx-auto mb-3" aria-hidden="true" />
                 <p className="text-sm text-slate-700">{remainingError}</p>
                 <button
                   type="button"
                   onClick={() =>
-                    fetchRemainingQuestions(
+                    loadSequentialSteps(
                       activeRunIdRef.current,
+                      failedStep,
                       mission.missionTitle,
-                      mission.regionContext,
-                      previousTitlesRef.current.slice(-8)
+                      mission.regionContext
                     )
                   }
                   className="mt-4 inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-sky-700 hover:bg-sky-800 rounded-lg transition-colors cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" aria-hidden="true" />
-                  <span>Qayta yuklash</span>
+                  <span>{failedStep}-topshiriqni qayta yuklash</span>
                 </button>
               </div>
             )}
@@ -321,7 +334,6 @@ export default function App() {
                   transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
                   className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 shadow-sm"
                 >
-                  {/* Question Header */}
                   <div className="pb-5 mb-6 border-b border-slate-100">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
                       <span className="font-mono tabular-nums text-sky-700 font-semibold">
@@ -341,7 +353,6 @@ export default function App() {
                     </p>
                   </div>
 
-                  {/* Interactive Mechanic Body */}
                   {currentQuestion.type === 'factory_location' &&
                     currentAnswer.type === 'factory_location' && (
                       <FactoryLocationTask

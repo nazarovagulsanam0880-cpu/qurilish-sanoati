@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import type {
   MissionBundle,
   FactoryLocationQuestion,
@@ -376,14 +376,13 @@ async function generateJson<T>(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.1-flash-lite',
         contents: prompt,
         config: {
           systemInstruction:
             "Siz faqat berilgan JSON schema formatida javob qaytaradigan o'zbek tilidagi (lotin alifbosida) iqtisodiy geografiya ekspertisiz. Matnlar lo'nda, aniq va imlo xatolarsiz bo'lsin.",
           responseMimeType: 'application/json',
           responseSchema: schema,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
       const rawText = (response.text ?? '').trim();
@@ -527,7 +526,6 @@ app.post('/api/mission/start', async (req, res) => {
     ) {
       const ready = bufferedStartMission;
       bufferedStartMission = null;
-      triggerWarmStart();
       res.json(ready);
       return;
     }
@@ -540,7 +538,6 @@ app.post('/api/mission/start', async (req, res) => {
           !previousTitles.includes(warmed.firstQuestion.title)
         ) {
           bufferedStartMission = null;
-          triggerWarmStart();
           res.json(warmed);
           return;
         }
@@ -555,8 +552,229 @@ app.post('/api/mission/start', async (req, res) => {
       payload.missionTitle,
       payload.firstQuestion.title,
     ].slice(-12);
-    triggerWarmStart();
     res.json(payload);
+  } catch (error) {
+    handleApiError(res, error);
+  }
+});
+
+// Fast single-step endpoint (step 2..5) for sequential background preloading
+app.post('/api/mission/question', async (req, res) => {
+  try {
+    const ai = getGeminiClient();
+    const step = Number(req.body?.step);
+    if (![2, 3, 4, 5].includes(step)) {
+      res.status(400).json({
+        error: 'INVALID_STEP',
+        message: "Noto'g'ri topshiriq bosqichi ko'rsatildi.",
+      });
+      return;
+    }
+
+    const missionTitle =
+      typeof req.body?.missionTitle === 'string'
+        ? req.body.missionTitle.trim().slice(0, 140)
+        : 'Qurilish materiallari sanoati';
+    const regionContext =
+      typeof req.body?.regionContext === 'string'
+        ? req.body.regionContext.trim().slice(0, 220)
+        : "O'zbekiston va Markaziy Osiyo hududlari";
+    const previousTitles = sanitizeTitles(req.body?.previousTitles);
+    const seed = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+    const avoidText = previousTitles.length > 0 ? `\nOldingilarni takrorlama: ${previousTitles.join(', ')}` : '';
+
+    if (step === 2) {
+      const prompt = `Missiya: "${missionTitle}" (${regionContext}). Kod: ${seed}-Q2.${avoidText}
+"Xomashyo va mahsulot zanjiri" turida 2-topshiriqni tuz.
+Aynan 4 ta turli mineral xomashyo (ohaktosh, kvars qumi, gips, bazalt, kaolin, granit, gil, mergel, perlitlardan 4 tasi) va ulardan olinadigan 4 ta tayyor qurilish materiali juftligini sof o'zbek tilida (lotin) tuz. Matnlar lo'nda bo'lsin.`;
+
+      const rawQ2 = await generateJson<{
+        title: string;
+        scenario: string;
+        pairs: Array<{ id: string; rawMaterial: string; rawDetail: string; product: string; productDetail: string }>;
+        explanation: string;
+      }>(ai, prompt, chainMatchingSchema);
+
+      const pairs = (rawQ2.pairs ?? []).slice(0, 4).map((p, idx) => ({
+        id: p.id || `pair-${idx + 1}`,
+        rawMaterial: p.rawMaterial,
+        rawDetail: p.rawDetail,
+        product: p.product,
+        productDetail: p.productDetail,
+      }));
+      if (pairs.length < 4) throw new Error('INVALID_PAIRS_COUNT');
+
+      let shuffledProducts = shuffleArray(
+        pairs.map((p) => ({ id: p.id, product: p.product, productDetail: p.productDetail }))
+      );
+      if (shuffledProducts.every((item, idx) => item.id === pairs[idx].id) && shuffledProducts.length >= 2) {
+        shuffledProducts = [...shuffledProducts.slice(1), shuffledProducts[0]];
+      }
+
+      const q2: ChainMatchingQuestion = {
+        id: 'q2-chain',
+        type: 'chain_matching',
+        typeLabel: 'Xomashyo va mahsulot zanjiri',
+        title: rawQ2.title,
+        scenario: rawQ2.scenario,
+        pairs,
+        shuffledProducts,
+        explanation: rawQ2.explanation,
+      };
+      res.json({ question: q2 });
+      return;
+    }
+
+    if (step === 3) {
+      const prompt = `Missiya: "${missionTitle}" (${regionContext}). Kod: ${seed}-Q3.${avoidText}
+"Ortiqcha omilni chiqarib tashlash" turida 3-topshiriqni tuz.
+Muayyan qurilish materiallari zavodi (targetIndustry) uchun aynan 5 ta joylashuv omili tuz: 4 tasi hal qiluvchi geografik-iqtisodiy omil, aynan 1 tasi (oddFactorId) esa ta'sir qilmaydigan yoki xato omil bo'lsin. Sof o'zbek tilida, lo'nda.`;
+
+      const rawQ3 = await generateJson<{
+        title: string;
+        scenario: string;
+        targetIndustry: string;
+        factors: Array<{ id: string; label: string; category: string; description: string }>;
+        oddFactorId: string;
+        explanation: string;
+      }>(ai, prompt, oddFactorSchema);
+
+      const factors = (rawQ3.factors ?? []).slice(0, 5).map((f, idx) => ({
+        id: f.id || `factor-${idx + 1}`,
+        label: f.label,
+        category: f.category,
+        description: f.description,
+      }));
+      if (factors.length < 4) throw new Error('INVALID_FACTORS_COUNT');
+      const oddFactorId = factors.some((f) => f.id === rawQ3.oddFactorId)
+        ? rawQ3.oddFactorId
+        : factors[factors.length - 1].id;
+
+      const q3: OddFactorOutQuestion = {
+        id: 'q3-odd-factor',
+        type: 'odd_factor_out',
+        typeLabel: 'Ortiqcha omilni chiqarib tashlash',
+        title: rawQ3.title,
+        scenario: rawQ3.scenario,
+        targetIndustry: rawQ3.targetIndustry,
+        factors,
+        oddFactorId,
+        explanation: rawQ3.explanation,
+      };
+      res.json({ question: q3 });
+      return;
+    }
+
+    if (step === 4) {
+      const prompt = `Missiya: "${missionTitle}" (${regionContext}). Kod: ${seed}-Q4.${avoidText}
+"Logistika va iqtisodiy muammo" turida 4-topshiriqni tuz.
+Qurilish materiallari yetkazib berish yoki tannarx muammosi bo'yicha keys, aynan 3 ta raqamli ko'rsatkich (metrics) va aynan 4 ta yechim (correctSolutionId eng samarali, partialSolutionId qisman yechim) tuz. Sof o'zbek tilida, lo'nda.`;
+
+      const rawQ4 = await generateJson<{
+        title: string;
+        scenario: string;
+        metrics: Array<{ label: string; value: string }>;
+        solutions: Array<{ id: string; title: string; description: string }>;
+        correctSolutionId: string;
+        partialSolutionId: string;
+        explanation: string;
+      }>(ai, prompt, logisticsCaseSchema);
+
+      const solutions = (rawQ4.solutions ?? []).slice(0, 4).map((s, idx) => ({
+        id: s.id || `sol-${idx + 1}`,
+        title: s.title,
+        description: s.description,
+      }));
+      if (solutions.length < 4) throw new Error('INVALID_SOLUTIONS_COUNT');
+      const correctSolutionId = solutions.some((s) => s.id === rawQ4.correctSolutionId)
+        ? rawQ4.correctSolutionId
+        : solutions[0].id;
+      let partialSolutionId = solutions.some((s) => s.id === rawQ4.partialSolutionId)
+        ? rawQ4.partialSolutionId
+        : solutions[1].id;
+      if (partialSolutionId === correctSolutionId) {
+        partialSolutionId = solutions.find((s) => s.id !== correctSolutionId)?.id ?? solutions[1].id;
+      }
+
+      const q4: LogisticsCaseQuestion = {
+        id: 'q4-logistics',
+        type: 'logistics_case',
+        typeLabel: 'Logistika va iqtisodiy muammo',
+        title: rawQ4.title,
+        scenario: rawQ4.scenario,
+        metrics: (rawQ4.metrics ?? []).slice(0, 3),
+        solutions,
+        correctSolutionId,
+        partialSolutionId,
+        explanation: rawQ4.explanation,
+      };
+      res.json({ question: q4 });
+      return;
+    }
+
+    // step === 5
+    const prompt = `Missiya: "${missionTitle}" (${regionContext}). Kod: ${seed}-Q5.${avoidText}
+"Sanoat klasteri missiyasi" turida 5-topshiriqni tuz.
+Ma'lum qurilish maqsadi (targetGoal) uchun 3 ustunli samarali zanjir tuz: rawOptions (3 ta), transportOptions (3 ta), consumerOptions (3 ta) va correctCombo. Sof o'zbek tilida, lo'nda.`;
+
+    const rawQ5 = await generateJson<{
+      title: string;
+      scenario: string;
+      targetGoal: string;
+      rawOptions: Array<{ id: string; label: string; hint: string }>;
+      transportOptions: Array<{ id: string; label: string; hint: string }>;
+      consumerOptions: Array<{ id: string; label: string; hint: string }>;
+      correctCombo: { rawId: string; transportId: string; consumerId: string };
+      explanation: string;
+    }>(ai, prompt, clusterMissionSchema);
+
+    const rawOptions = (rawQ5.rawOptions ?? []).slice(0, 3).map((o, i) => ({
+      id: o.id || `raw-${i + 1}`,
+      label: o.label,
+      hint: o.hint,
+    }));
+    const transportOptions = (rawQ5.transportOptions ?? []).slice(0, 3).map((o, i) => ({
+      id: o.id || `tr-${i + 1}`,
+      label: o.label,
+      hint: o.hint,
+    }));
+    const consumerOptions = (rawQ5.consumerOptions ?? []).slice(0, 3).map((o, i) => ({
+      id: o.id || `cons-${i + 1}`,
+      label: o.label,
+      hint: o.hint,
+    }));
+    if (rawOptions.length < 3 || transportOptions.length < 3 || consumerOptions.length < 3) {
+      throw new Error('INVALID_CLUSTER_OPTIONS');
+    }
+
+    const q5: ClusterMissionQuestion = {
+      id: 'q5-cluster',
+      type: 'cluster_mission',
+      typeLabel: 'Sanoat klasteri missiyasi',
+      title: rawQ5.title,
+      scenario: rawQ5.scenario,
+      targetGoal: rawQ5.targetGoal,
+      rawOptions,
+      transportOptions,
+      consumerOptions,
+      correctCombo: {
+        rawId: rawOptions.some((o) => o.id === rawQ5.correctCombo.rawId)
+          ? rawQ5.correctCombo.rawId
+          : rawOptions[0].id,
+        transportId: transportOptions.some((o) => o.id === rawQ5.correctCombo.transportId)
+          ? rawQ5.correctCombo.transportId
+          : transportOptions[0].id,
+        consumerId: consumerOptions.some((o) => o.id === rawQ5.correctCombo.consumerId)
+          ? rawQ5.correctCombo.consumerId
+          : consumerOptions[0].id,
+      },
+      explanation: rawQ5.explanation,
+    };
+
+    // Once Q5 is generated, pre-warm next game's Q1 quietly
+    triggerWarmStart();
+
+    res.json({ question: q5 });
   } catch (error) {
     handleApiError(res, error);
   }
@@ -573,7 +791,7 @@ const remainingMissionSchema = {
   },
 };
 
-// Phase 2: Generates Questions 2-5 in a single coherent call while student solves Question 1
+// Legacy batch endpoint kept for compatibility
 app.post('/api/mission/remaining', async (req, res) => {
   try {
     const ai = getGeminiClient();
@@ -637,7 +855,6 @@ app.post('/api/mission/remaining', async (req, res) => {
     const rawQ4 = raw.logisticsCase;
     const rawQ5 = raw.clusterMission;
 
-    // Build Q2
     const pairs = (rawQ2.pairs ?? []).slice(0, 4).map((p, idx) => ({
       id: p.id || `pair-${idx + 1}`,
       rawMaterial: p.rawMaterial,
@@ -665,7 +882,6 @@ app.post('/api/mission/remaining', async (req, res) => {
       explanation: rawQ2.explanation,
     };
 
-    // Build Q3
     const factors = (rawQ3.factors ?? []).slice(0, 5).map((f, idx) => ({
       id: f.id || `factor-${idx + 1}`,
       label: f.label,
@@ -689,7 +905,6 @@ app.post('/api/mission/remaining', async (req, res) => {
       explanation: rawQ3.explanation,
     };
 
-    // Build Q4
     const solutions = (rawQ4.solutions ?? []).slice(0, 4).map((s, idx) => ({
       id: s.id || `sol-${idx + 1}`,
       title: s.title,
@@ -719,7 +934,6 @@ app.post('/api/mission/remaining', async (req, res) => {
       explanation: rawQ4.explanation,
     };
 
-    // Build Q5
     const rawOptions = (rawQ5.rawOptions ?? []).slice(0, 3).map((o, i) => ({
       id: o.id || `raw-${i + 1}`,
       label: o.label,

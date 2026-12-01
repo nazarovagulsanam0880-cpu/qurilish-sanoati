@@ -6,6 +6,7 @@ const BANNER_SRC = '/src/assets/images/industrial_geography_banner_1795789165775
 interface ProgressHudProps {
   currentQuestionNumber: number;
   totalQuestions: number;
+  loadedQuestionsCount: number;
   currentScore: number;
   completedCount: number;
   missionTitle: string;
@@ -16,6 +17,7 @@ interface ProgressHudProps {
 export function ProgressHud({
   currentQuestionNumber,
   totalQuestions,
+  loadedQuestionsCount,
   currentScore,
   completedCount,
   missionTitle,
@@ -24,6 +26,13 @@ export function ProgressHud({
 }: ProgressHudProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const progressPercent = Math.round((completedCount / totalQuestions) * 100);
+
+  const statusText =
+    loadedQuestionsCount >= totalQuestions
+      ? 'Barcha 5 ta topshiriq tayyor'
+      : isPrefetchingRemaining
+      ? `${loadedQuestionsCount + 1}-topshiriq fonda tayyorlanmoqda (${loadedQuestionsCount}/${totalQuestions} tayyor)...`
+      : `${loadedQuestionsCount}/${totalQuestions} topshiriq yuklangan`;
 
   return (
     <section
@@ -78,13 +87,9 @@ export function ProgressHud({
       </div>
 
       <div className="px-4 sm:px-5 pb-4">
-        <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
-          <span>
-            {isPrefetchingRemaining
-              ? 'Keyingi topshiriqlar fonda tayyorlanmoqda...'
-              : 'Barcha 5 ta topshiriq tayyor'}
-          </span>
-          <span className="font-mono tabular-nums text-slate-300">{progressPercent}%</span>
+        <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5 gap-4">
+          <span className="truncate">{statusText}</span>
+          <span className="font-mono tabular-nums text-slate-300 shrink-0">{progressPercent}%</span>
         </div>
         <div
           className="h-2 w-full bg-slate-800 rounded-full overflow-hidden"
